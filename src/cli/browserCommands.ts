@@ -85,6 +85,9 @@ export const registerBrowserCommands = (
         include_storage_fingerprints: {
           description: "Include content-derived storage fingerprints",
         },
+        include_css_variables: {
+          description: "Include root CSS custom properties and variables",
+        },
       },
       evidenceDelivery: true,
     },

@@ -223,7 +223,7 @@ export const listBrowserTargetsInputSchema = z.strictObject({
   ...browserInput,
 });
 
-const inspectWebPageInputFacts = {
+const baseBrowserInspectionFacts = {
   ...browserInput,
   target_id: z.string().min(1),
   command_timeout_ms: webRuntimeCommandTimeoutSchema,
@@ -235,6 +235,19 @@ const inspectWebPageInputFacts = {
   include_storage_keys: z.boolean().default(false),
   include_storage_fingerprints: z.boolean().default(false),
 } as const;
+
+export const inspectWebPageInputFacts = {
+  ...baseBrowserInspectionFacts,
+  include_css_variables: z
+    .boolean()
+    .default(false)
+    .describe("Include root CSS custom properties and variables"),
+} as const;
+
+export const analyzeWebBundleBaseShapeSchema = z.strictObject({
+  ...baseBrowserInspectionFacts,
+  include_script_sources: z.literal(true).default(true),
+});
 
 export const inspectWebPageShapeSchema = z.strictObject({
   ...inspectWebPageInputFacts,
@@ -248,8 +261,11 @@ const inspectWebPageWithSourceShapeSchema = z.strictObject({
 
 type InspectWebPageShape = z.output<typeof inspectWebPageShapeSchema>;
 
-export const refineInspectWebPageInput = (
-  input: InspectWebPageShape,
+export const refineBrowserStorageInput = (
+  input: {
+    readonly include_storage_fingerprints?: boolean;
+    readonly include_storage_keys?: boolean;
+  },
   context: z.RefinementCtx,
 ): void => {
   if (input.include_storage_fingerprints && !input.include_storage_keys)
@@ -258,6 +274,13 @@ export const refineInspectWebPageInput = (
       path: ["include_storage_fingerprints"],
       message: "Storage fingerprints require storage key capture",
     });
+};
+
+export const refineInspectWebPageInput = (
+  input: InspectWebPageShape,
+  context: z.RefinementCtx,
+): void => {
+  refineBrowserStorageInput(input, context);
 };
 
 /** Caller schema for source-capturing inspection and bundle analysis. */
