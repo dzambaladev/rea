@@ -1622,3 +1622,330 @@ it("leaves non-ASCII ANSI extensions uninterpreted", async () => {
     extension: ".ア",
   });
 });
+
+/**
+ * Win32 strips trailing spaces and periods from a name before it opens the file, so a
+ * shortcut that stores `app.exe.` still reaches `app.exe`. A `\\?\` path skips that pass,
+ * and only a filesystem field gets it: a `RelativePath` URL keeps its own reading.
+ */
+const trimmedExtensionFor = async (localBasePath: string) => {
+  const report = await parse(
+    windowsShortcutBytes({ iconLocation: "", linkInfo: { localBasePath } }),
+  );
+  const found = report.observations.find(
+    ({ kind }) => kind === "target_extension",
+  );
+  return found?.kind === "target_extension" ? found.extension : undefined;
+};
+
+it.each([
+  ["C:\\Tools\\app.exe.", ".exe"],
+  ["C:\\Tools\\app.exe ", ".exe"],
+  ["C:\\Tools\\app.exe. .", ".exe"],
+  ["C:\\Tools\\report.", null],
+] as const)(
+  "derives the extension of %s as Win32 opens it",
+  async (path, expected) => {
+    expect(await trimmedExtensionFor(path)).toBe(expected);
+  },
+);
+
+it.each(["\\\\?\\C:\\Tools\\app.exe.", "C:\\Tools\\%NAME%.exe."] as const)(
+  "keeps %s as written, because the trim is skipped",
+  async (path) => {
+    expect(await trimmedExtensionFor(path)).toBeNull();
+  },
+);
+
+/**
+ * The extension belongs to the joined target, not to CommonPathSuffix alone:
+ *
+ *   LocalBasePath = \\?\C:\Tools, suffix = app.exe.  -> no extension (a device path keeps the period)
+ *   LocalBasePath = C:\Tools,     suffix = app.exe.  -> .exe
+ *   LocalBasePath = C:\Tools,     suffix = report.   -> null (trimmed to `report`)
+ */
+it("derives the extension from the joined LinkInfo target", async () => {
+  const extensionFor = async (
+    localBasePath: string,
+    commonPathSuffix: string,
+  ) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: { localBasePath, commonPathSuffix },
+        relativePath: "",
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("\\\\?\\C:\\Tools", "app.exe.")).toBeNull();
+  expect(await extensionFor("C:\\Tools", "app.exe.")).toBe(".exe");
+  expect(await extensionFor("C:\\Tools", "report.")).toBeNull();
+});
+
+/**
+ * A URL recorded in RelativePath keeps its own trailing dot: Win32 name trimming
+ * applies only to text the host would open as a Win32 path.
+ */
+it("keeps a URL's trailing dot out of the published target extension", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  // The dot is part of the HTTP resource name, so no extension is published.
+  expect(await extensionFor("https://example.test/app.exe.")).toBeNull();
+  // A Win32 relative name is still trimmed the way Win32 opens it.
+  expect(await extensionFor("app.exe.")).toBe(".exe");
+});
+
+/**
+ * `//host/path` is either a scheme-relative URL or a forward-slash UNC path, and
+ * the bytes carry nothing that separates them, so the name stays as written: no
+ * Win32 trimming means no extension is published for a trailing period.
+ */
+it("leaves a scheme-relative target's name as written", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("//example.test/app.exe.")).toBeNull();
+  // Without a trailing period the stored name still yields its extension.
+  expect(await extensionFor("//example.test/app.exe")).toBe(".exe");
+});
+
+/**
+ * A single letter and a colon is a drive, not a scheme, so a forward-slash drive
+ * path keeps the Win32 name pass that a URL correctly skips.
+ */
+it("leaves a forward-slash drive path name unknown", async () => {
+  const report = await parse(
+    windowsShortcutBytes({
+      linkInfo: null,
+      relativePath: "C://Tools/app.exe.",
+      idList: null,
+      iconLocation: "",
+    }),
+  );
+  const found = report.observations.find(
+    ({ kind }) => kind === "target_extension",
+  );
+  // A forward slash after the designator spells the same as a custom URI, so the
+  // name stays unknown rather than being trimmed on a guess.
+  expect(
+    found?.kind === "target_extension" ? found.extension : undefined,
+  ).toBeNull();
+});
+
+/**
+ * A scheme without `//` still names a URI, so its final period is URI data rather
+ * than a Win32 trailing period. Only a single-letter drive keeps the name pass.
+ */
+it("leaves a scheme-only URI's name as written", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("mailto:launcher.exe.")).toBeNull();
+  expect(await extensionFor("https:example.test/app.exe.")).toBeNull();
+  // The drive arm still opens the name through Win32.
+  expect(await extensionFor("C:\\Tools\\app.exe.")).toBe(".exe");
+});
+
+/**
+ * A drive designator names no file, so a drive-relative hidden name has no
+ * extension: Win32's final segment is `.profile`, and a leading dot names none.
+ */
+it("reads no extension from a drive-relative hidden name", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("C:.profile.")).toBeNull();
+  expect(await extensionFor("C:\\.profile.")).toBeNull();
+  expect(await extensionFor(".profile.")).toBeNull();
+  // A named file under the same drive still yields its extension.
+  expect(await extensionFor("C:\\Tools\\app.exe.")).toBe(".exe");
+});
+
+/**
+ * A one-letter prefix is either a drive designator or a custom URI scheme, and the
+ * stored text does not separate them, so the name is left as written.
+ */
+it("leaves a one-letter scheme ambiguous rather than trimming it", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("x:launcher.exe.")).toBeNull();
+  // A designator followed by a separator is unambiguously a drive path.
+  expect(await extensionFor("X:\\Tools\\app.exe.")).toBe(".exe");
+});
+
+/**
+ * A designator never belongs to the name, in either branch: `C:.profile` holds
+ * `.profile`, and a hierarchical one-letter URI keeps its resource text.
+ */
+it("reads no extension from a hidden name or a hierarchical one-letter URI", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("C:.profile")).toBeNull();
+  expect(await extensionFor("x://example.test/launcher.exe.")).toBeNull();
+  expect(await extensionFor("C:\\Tools\\app.exe.")).toBe(".exe");
+});
+
+/**
+ * An unexpanded variable may expand to a verbatim `\\?\` path, so a trailing space
+ * names no known extension: Win32 would strip it, a verbatim path would keep it.
+ */
+it("keeps a variable-dependent trailing space unknown", async () => {
+  const extensionFor = async (relativePath: string) => {
+    const report = await parse(
+      windowsShortcutBytes({
+        linkInfo: null,
+        relativePath,
+        idList: null,
+        iconLocation: "",
+      }),
+    );
+    const found = report.observations.find(
+      ({ kind }) => kind === "target_extension",
+    );
+    return found?.kind === "target_extension" ? found.extension : undefined;
+  };
+  expect(await extensionFor("%ROOT%\\app.exe ")).toBeNull();
+  // A literal path with no variable still opens through Win32, which strips it.
+  expect(await extensionFor("C:\\Tools\\app.exe ")).toBe(".exe");
+});
+
+/**
+ * Only ASCII letters name a drive or a scheme: Unicode case folding maps the
+ * Kelvin sign onto `k`, so `iu` would read `\u212A:` as a drive designator.
+ */
+it("does not read a Kelvin sign as a drive letter", async () => {
+  const report = await parse(
+    windowsShortcutBytes({
+      linkInfo: null,
+      relativePath: "\u212a:\\Tools\\app.exe.",
+      idList: null,
+      iconLocation: "",
+    }),
+  );
+  const found = report.observations.find(
+    ({ kind }) => kind === "target_extension",
+  );
+  // No drive designator, and `\u212a:` is not an ASCII scheme, so the name is
+  // trimmed as a plain relative path only if it carried no prefix; it does, so
+  // the stored text stands and the terminal period names no extension.
+  expect(found?.kind === "target_extension" ? found.extension : undefined).toBe(
+    null,
+  );
+});
+
+/**
+ * A Windows variable name may contain a path separator, so `%A/B%` is one
+ * unexpanded reference rather than literal text.
+ */
+it("detects a variable name that contains a separator", async () => {
+  const report = await parse(
+    windowsShortcutBytes({
+      linkInfo: null,
+      relativePath: "%A/B%\\app.exe.",
+      idList: null,
+      iconLocation: "",
+    }),
+  );
+  const found = report.observations.find(
+    ({ kind }) => kind === "target_extension",
+  );
+  expect(found?.kind === "target_extension" ? found.extension : undefined).toBe(
+    null,
+  );
+});
+
+/**
+ * A device prefix fixes the normalization mode no matter what the variable
+ * expands to, so the stored name is read as written rather than left unknown.
+ */
+it("reads a name under an explicit device prefix", async () => {
+  const report = await parse(
+    windowsShortcutBytes({
+      linkInfo: null,
+      relativePath: "\\\\?\\C:\\%DIR%\\app.exe ",
+      idList: null,
+      iconLocation: "",
+    }),
+  );
+  const found = report.observations.find(
+    ({ kind }) => kind === "target_extension",
+  );
+  // Verbatim storage keeps the trailing space as part of the name.
+  expect(found?.kind === "target_extension" ? found.extension : undefined).toBe(
+    ".exe ",
+  );
+});
