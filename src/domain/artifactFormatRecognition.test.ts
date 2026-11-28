@@ -270,6 +270,64 @@ it("decides an auditd claim on a multi-megabyte prefix without overflowing the s
   });
 });
 
+it("recognizes a Kubernetes audit log by its first event and leaves other JSON alone", () => {
+  const event = Buffer.from(
+    `${JSON.stringify({
+      kind: "Event",
+      apiVersion: "audit.k8s.io/v1",
+      auditID: "0f5e3b1c-0000-4000-8000-000000000001",
+      stage: "RequestReceived",
+      requestURI: "/api/v1/namespaces/default/pods",
+    })}\n`,
+  );
+  expect(recognize(event)).toMatchObject({
+    state: "recognized",
+    format: "kubernetes-audit-log",
+  });
+  // A JSON object without an auditID, or with a stage the API does not define,
+  // is not a claim this format makes.
+  expect(
+    recognize(
+      Buffer.from(
+        `${JSON.stringify({ kind: "Pod", stage: "RequestReceived" })}\n`,
+      ),
+    ),
+  ).toBeUndefined();
+  expect(
+    recognize(
+      Buffer.from(`${JSON.stringify({ auditID: "a", stage: "Started" })}\n`),
+    ),
+  ).toBeUndefined();
+});
+
+it("does not claim JSON with nested or malformed Kubernetes audit fields", () => {
+  for (const line of [
+    '{"payload":{"auditID":"a","stage":"RequestReceived"}}',
+    '{"auditID":"a","payload":[{"stage":"RequestReceived"}]}',
+    '{"stage":"RequestReceived","payload":{"auditID":"a"}}',
+    '{"auditID":42,"stage":"RequestReceived"}',
+    '{"auditID":"a","stage":"RequestReceived","stage":"Unknown"}',
+    '{"auditID":"a","stage":"RequestReceived","invalid":',
+  ])
+    expect(recognize(Buffer.from(line))).toBeUndefined();
+});
+
+it("seeks the remainder after seeing audit fields in a clipped JSON prefix", () => {
+  const first = String.raw`{"auditID":"a","st\u0061ge":"RequestReceived","requestObject":{"message":"`;
+  const document = Buffer.from(`${first}€"}}\n`);
+  const clipped = document.subarray(0, Buffer.byteLength(first) + 1);
+  expect(
+    recognizeArtifactFormat({
+      prefix: clipped,
+      fileSize: document.length,
+      espFlashLayout: false,
+    }),
+  ).toMatchObject({
+    state: "needs-input",
+    format: "kubernetes-audit-log",
+  });
+});
+
 it("recognizes an Android sparse image by its 0xED26FF3A magic", () => {
   expect(recognize(mixedAndroidSparseImage())).toMatchObject({
     state: "recognized",
